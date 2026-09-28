@@ -1,7 +1,28 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-runs/
-data/full/
+pytest-cache-files-*/
 .DS_Store
 *.egg-info/
+
+# Experiment outputs and downloaded data (only the shipped toy set is tracked)
+runs/
+data/*
+!data/README.md
+!data/toy/
+
+# Local working notes
+PLAN.md
+IDEAS.md
+
+# Submission zips and build output
+dist/
+*.zip
+
+# Editor, OS and environment files
+.vscode/
+.idea/
+.venv/
+venv/
+Thumbs.db
+desktop.ini

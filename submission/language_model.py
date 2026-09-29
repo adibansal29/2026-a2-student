@@ -8,7 +8,10 @@ score_candidates() and relevance_model_feedback():
                          and cached.
   smoothed_prob          P(w|D) under Dirichlet, Jelinek-Mercer or two-stage
                          smoothing (Section 3.1).
-  query_log_likelihood   log P(Q|D) = sum over query terms of log P(q|D).
+  query_log_likelihood   log P(Q|D) = sum over query terms of log P(q|D),
+                         optionally with P(q|D) a mixture of the whole
+                         document's model and its lead's (first terms, where
+                         the title sits).
   rank_by_score          top-k with deterministic tie-breaking.
   min_pair_distance /    the MinDist term-proximity measure of Tao & Zhai
   proximity_score        (SIGIR 2007), an optional extra signal on top of the
@@ -24,9 +27,8 @@ analysing every token, while calling the stemmer once per word type.
 """
 import math
 from collections import Counter
-from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from submission.lm_utils import tokenize
 from submission.text_analysis import Analyzer
 
 SMOOTHING_METHODS = ("dirichlet", "jm", "two_stage")
@@ -46,8 +48,12 @@ class CollectionModel:
         self.collection_length = 0
         self._doc_cache: Dict[str, Tuple[Counter, int]] = {}
         self._sequence_cache: Dict[str, List[str]] = {}
+        self._lead_cache: Dict[Tuple[str, int], Tuple[Counter, int]] = {}
         self.doc_freq: Counter = Counter()  # number of documents containing each term
         self.doc_freq_total = 0  # sum of doc_freq over all terms
+        self.doc_length_hist: Counter = Counter()
+        self.document_count = 0
+        self.spud_background_mass = 0.0
         self.background = "cf"  # which P(w|C) collection_prob() returns
 
     @classmethod
@@ -59,20 +65,28 @@ class CollectionModel:
         analyze = analyzer.analyze_token
         for doc_id, text in corpus:
             model.doc_texts[doc_id] = text
-            tokens = tokenize(text)
-            raw_counts.update(tokens)
+            tokens = analyzer.tokens(text)
+            doc_raw_counts = Counter(tokens)
+            raw_counts.update(doc_raw_counts)
             present = set()
-            for raw in set(tokens):
+            doc_length = 0
+            for raw, count in doc_raw_counts.items():
                 for term, is_stop in analyze(raw):
                     if not (drop_doc_stopwords and is_stop):
                         present.add(term)
+                        doc_length += count
             model.doc_freq.update(present)
+            model.doc_length_hist[doc_length] += 1
+            model.document_count += 1
         for raw, count in raw_counts.items():
             for term, is_stop in analyzer.analyze_token(raw):
                 if not (drop_doc_stopwords and is_stop):
                     model.term_counts[term] += count
         model.collection_length = sum(model.term_counts.values())
         model.doc_freq_total = sum(model.doc_freq.values())
+        model.spud_background_mass = estimate_spud_background_mass(
+            model.doc_freq_total, model.document_count, model.doc_length_hist
+        )
         return model
 
     def collection_prob(self, term: str) -> float:
@@ -107,6 +121,18 @@ class CollectionModel:
         if cached is None:
             cached = self.analyzer.terms(self.doc_texts.get(doc_id, ""), self.drop_doc_stopwords)
             self._sequence_cache[doc_id] = cached
+        return cached
+
+    def lead_stats(self, doc_id: str, n_terms: int) -> Tuple[Counter, int]:
+        """(term counts, length) of the document's first n_terms terms. The
+        ir_datasets text format puts the title first, so this is a stand-in
+        title field. Cached per (document, n_terms)."""
+        key = (doc_id, n_terms)
+        cached = self._lead_cache.get(key)
+        if cached is None:
+            lead = self.doc_sequence(doc_id)[:n_terms]
+            cached = (Counter(lead), len(lead))
+            self._lead_cache[key] = cached
         return cached
 
     def query_terms(self, query: str, drop_stopwords: bool, skip: FrozenSet[str] = frozenset()) -> List[str]:
@@ -145,6 +171,9 @@ def query_log_likelihood(
     jm_lambda: float,
     term_weights: Optional[Sequence[float]] = None,
     dir_plus_delta: float = 0.0,
+    lead_weight: float = 0.0,
+    lead_terms: int = 0,
+    lead_mu: float = 0.0,
 ) -> float:
     """log P(Q|D) = sum_{q in Q} log P(q|D), repeated query terms counted
     once per occurrence.
@@ -153,17 +182,111 @@ def query_log_likelihood(
     query model, sum_q w_q log P(q|D). dir_plus_delta > 0 adds the Dir+
     lower bound of Lv & Zhai (CIKM 2011), log(1 + delta / (mu P(q|C))), for
     every query term the document contains; added to the full log P(q|D) it
-    ranks exactly like their Dir+ formula."""
+    ranks exactly like their Dir+ formula.
+
+    lead_weight > 0 (with lead_terms > 0) makes P(q|D) a mixture of field
+    models (Ogilvie & Callan, SIGIR 2003):
+    (1 - lead_weight) P(q|D) + lead_weight P(q|lead), where the lead is the
+    first lead_terms terms of D, smoothed the same way with prior lead_mu."""
     counts, length = model.doc_stats(doc_id)
+    lead = model.lead_stats(doc_id, lead_terms) if lead_weight > 0 and lead_terms > 0 else None
     score = 0.0
     for i, term in enumerate(query_terms):
         tf = counts.get(term, 0)
         p_collection = model.collection_prob(term)
         p = smoothed_prob(tf, length, p_collection, method, mu, jm_lambda)
+        if lead is not None:
+            p_lead = smoothed_prob(lead[0].get(term, 0), lead[1], p_collection, method, lead_mu, jm_lambda)
+            p = (1.0 - lead_weight) * p + lead_weight * p_lead
         contribution = math.log(p) if p > 0 else LOG_FLOOR
         if dir_plus_delta > 0 and tf > 0:
             contribution += math.log(1.0 + dir_plus_delta / (mu * p_collection))
         score += contribution * (term_weights[i] if term_weights is not None else 1.0)
+    return score
+
+
+def _digamma(x: float) -> float:
+    """Accurate positive-x digamma approximation using recurrence followed
+    by an asymptotic expansion. SPUD's collection-mass estimate only calls
+    this with positive arguments."""
+    if x <= 0:
+        raise ValueError("digamma is only defined here for positive x")
+    result = 0.0
+    while x < 8.0:
+        result -= 1.0 / x
+        x += 1.0
+    inv = 1.0 / x
+    inv2 = inv * inv
+    return result + math.log(x) - 0.5 * inv - inv2 * (
+        1.0 / 12.0 - inv2 * (1.0 / 120.0 - inv2 * (1.0 / 252.0))
+    )
+
+
+def estimate_spud_background_mass(
+    total_distinct_terms: int,
+    document_count: int,
+    length_hist: Mapping[int, int],
+    initial: float = 200.0,
+    max_iterations: int = 20,
+) -> float:
+    """Estimate SPUD's background DCM mass m_c by the fixed-point update in
+    Cummins, Paik & Lv (TOIS 2015), Eq. 19. A document-length histogram makes
+    each iteration O(number of distinct lengths), with no extra corpus pass."""
+    if total_distinct_terms <= 0 or document_count <= 0:
+        return 1.0
+    mass = max(initial, 1e-6)
+    for _ in range(max_iterations):
+        psi_mass = _digamma(mass)
+        denominator = sum(
+            count * (_digamma(length + mass) - psi_mass)
+            for length, count in length_hist.items()
+            if length > 0 and count > 0
+        )
+        if denominator <= 0 or not math.isfinite(denominator):
+            break
+        updated = total_distinct_terms / denominator
+        if updated <= 0 or not math.isfinite(updated):
+            break
+        if abs(updated - mass) <= 1e-8 * max(1.0, mass):
+            mass = updated
+            break
+        mass = updated
+    return mass
+
+
+def spud_log_likelihood(
+    query_counts: Mapping[str, float],
+    doc_id: str,
+    model: CollectionModel,
+    mu: float,
+) -> float:
+    """Rank-equivalent SPUD-dir query likelihood (Cummins, Paik & Lv,
+    TOIS 2015, Eq. 17).
+
+    SPUD uses the number of distinct terms as document scope and normalises
+    term frequency by average within-document frequency, making the score
+    invariant to verbatim document duplication. Its background model is
+    df(t) / sum_j |unique_terms(D_j)|, statistics already built by prepare().
+    """
+    if mu <= 0:
+        raise ValueError("SPUD mu must be positive")
+    query_length = sum(query_counts.values())
+    if query_length <= 0:
+        return 0.0
+    counts, length = model.doc_stats(doc_id)
+    distinct = len(counts)
+    if length <= 0 or distinct <= 0 or model.doc_freq_total <= 0:
+        return LOG_FLOOR * query_length
+
+    score = query_length * math.log(mu / (mu + distinct))
+    background_mass = model.doc_freq_total
+    for term, query_count in query_counts.items():
+        tf = counts.get(term, 0)
+        df = model.doc_freq.get(term, 0)
+        if tf > 0 and df > 0 and query_count > 0:
+            score += query_count * math.log1p(
+                distinct * tf * background_mass / (mu * length * df)
+            )
     return score
 
 

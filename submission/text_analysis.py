@@ -2,8 +2,9 @@
 submission/text_analysis.py -- turning raw text into index terms, used
 identically for documents and queries.
 
-Pipeline for one raw token (lowercase alphanumeric run, from
-submission.lm_utils.tokenize):
+Text is optionally ASCII-folded first ("Müller" -> "Muller"), then cut into
+raw tokens (lowercase alphanumeric runs, submission.lm_utils.tokenize).
+Pipeline for one raw token:
   1. optionally split at letter/digit boundaries ("cov2" -> "cov", "2");
   2. flag stopwords (checked on the surface form, before stemming);
   3. stem non-stopwords with the chosen stemmer.
@@ -22,11 +23,33 @@ Analysis is memoised per raw token, so a corpus costs one stemmer call per
 distinct word, not per occurrence.
 """
 import re
+import unicodedata
 from typing import Callable, Dict, FrozenSet, List, Tuple
 
 from submission.lm_utils import tokenize
 
 _ALNUM_PART_RE = re.compile(r"[a-z]+|[0-9]+")
+
+# Latin letters that Unicode does not decompose into base letter + accent.
+_LATIN_EXTRA = str.maketrans({
+    "ß": "ss", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ø": "o", "Ø": "O", "đ": "d", "Đ": "D",
+    "ð": "d", "Ð": "D", "þ": "th", "Þ": "Th", "ł": "l", "Ł": "L", "ı": "i",
+})
+_COMBINING_RE = re.compile(r"[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]")
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
+
+
+def ascii_fold(text: str) -> str:
+    """ASCII-fold Latin text so "Müller", "Søren" and "Straße" match "Muller",
+    "Soren" and "Strasse": map the letters Unicode does not decompose, split
+    the rest into base letter + combining mark (NFKD), drop the marks, and
+    turn every other non-ASCII character into a space. The space keeps curly
+    apostrophes and dashes as token boundaries, as the [a-z0-9] tokenizer
+    treats them without folding."""
+    if text.isascii():
+        return text
+    decomposed = unicodedata.normalize("NFKD", text.translate(_LATIN_EXTRA))
+    return _NON_ASCII_RE.sub(" ", _COMBINING_RE.sub("", decomposed))
 
 # Classic English function-word list (in the spirit of the NLTK / SMART
 # lists), deliberately excluding single letters that carry meaning in this
@@ -203,13 +226,24 @@ class Analyzer:
     """Raw text -> terms. `analyze_token` is memoised; `terms` applies it to
     every token of a text and optionally drops stopwords."""
 
-    def __init__(self, stemmer: str = "porter", split_alnum: bool = True, stopwords: FrozenSet[str] = STOPWORDS):
+    def __init__(
+        self,
+        stemmer: str = "porter",
+        split_alnum: bool = True,
+        stopwords: FrozenSet[str] = STOPWORDS,
+        fold_accents: bool = False,
+    ):
         if stemmer not in STEMMERS:
             raise ValueError(f"unknown stemmer {stemmer!r}; choose from {sorted(STEMMERS)}")
         self._stem = STEMMERS[stemmer]
         self.split_alnum = split_alnum
         self.stopwords = stopwords
+        self.fold_accents = fold_accents
         self._cache: Dict[str, Tuple[Tuple[str, bool], ...]] = {}
+
+    def tokens(self, text: str) -> List[str]:
+        """Raw tokens of `text`, ASCII-folded first when fold_accents is set."""
+        return tokenize(ascii_fold(text) if self.fold_accents else text)
 
     def analyze_token(self, raw: str) -> Tuple[Tuple[str, bool], ...]:
         """(term, is_stopword) pairs for one raw token."""
@@ -227,7 +261,7 @@ class Analyzer:
         """Terms of `text`; raw tokens listed in `skip` are dropped before
         analysis."""
         out = []
-        for raw in tokenize(text):
+        for raw in self.tokens(text):
             if raw in skip:
                 continue
             for term, is_stop in self.analyze_token(raw):

@@ -44,13 +44,15 @@ change their signatures, or move them out of this file.
 
 Implementation: score_candidates() is a smoothed unigram query-likelihood
 reranker with configurable text analysis (submission/text_analysis.py) and
-smoothing (submission/language_model.py), with optional proximity and
-first-pass rank fusion on top (CONFIG). relevance_model_feedback()
+smoothing (submission/language_model.py), with an optional lead (title)
+field mixed into P(w|D) and optional proximity and first-pass rank fusion
+on top (CONFIG). relevance_model_feedback()
 estimates an RM1 or RM2 relevance model from pseudo_relevant_doc_ids,
 interpolates it with the query (RM3), and reranks candidate_doc_ids by
 cross-entropy (submission/relevance_models.py).
 """
 import math
+from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
 from submission.corpus_utils import load_corpus
@@ -61,6 +63,7 @@ from submission.language_model import (
     proximity_score,
     query_log_likelihood,
     rank_by_score,
+    spud_log_likelihood,
 )
 from submission.relevance_models import (
     FeedbackParams,
@@ -78,9 +81,10 @@ CONFIG: Dict[str, object] = {
     # Text analysis, applied identically to documents and queries.
     "stemmer": "porter",  # "porter", "s" (plurals only) or "none"
     "split_alnum": True,  # split letter/digit runs: "cov2" -> "cov", "2"
+    "fold_accents": True,  # ASCII-fold before tokenizing: "Müller" -> "muller" (otherwise "m", "ller"); on since 29 Sep: slightly higher leaderboard nDCG and MAP
     "doc_stopwords": False,  # also drop stopwords from documents
     "query_stopwords": True,
-    "query_filler": True,  # also drop QUERY_FILLER words ("kinds", "evidence", ...) from queries
+    "query_filler": False,  # also drop QUERY_FILLER words ("kinds", "evidence", ...) from queries; off since 29 Sep: the list came from the TREC-COVID dev queries, and off scored slightly higher on the leaderboard
     # Smoothing (Section 3.1): "dirichlet", "jm" or "two_stage".
     "smoothing": "dirichlet",
     "background": "df",  # P(w|C): "cf" = cf(w)/|C| (textbook) or "df" = df(w)/sum df (Hiemstra 1998)
@@ -89,9 +93,21 @@ CONFIG: Dict[str, object] = {
     "dir_plus_delta": 0.0,  # Dir+ lower bound (Lv & Zhai 2011); 0 = plain query likelihood
     "query_idf_power": 0.0,  # weight query terms by log(|C|/cf)^power; 0 = unweighted
     "length_prior": 0.0,  # score_candidates adds length_prior * log(1 + |D|) (a document prior)
+    # Optional lead ("title") field: the first lead_terms terms of a document, where the
+    # ir_datasets text puts the title, as a second unigram model mixed into P(w|D) (Ogilvie &
+    # Callan, SIGIR 2003): P(w|D) = (1 - lead_weight) P(w|doc) + lead_weight P(w|lead); 0 = off.
+    "lead_weight": 0.0,
+    "lead_terms": 15,
+    "lead_mu": 0.0,  # Dirichlet prior of P(w|lead); 0 = same as mu
+    # Base rankers. "same" makes the no-feedback Track B path use score_ranker.
+    # Automatic SPUD won the 29 Sep B-only leaderboard trial (0.5376 vs QL 0.5357).
+    "score_ranker": "spud",  # "ql" or "spud"
+    "fb_fallback_ranker": "same",  # "same", "ql", or "spud"
+    "spud_mu": 0.0,  # SPUD-dir μ'; 0 = automatic 4*m_c (paper's recommendation)
+    "spud_omega": 0.8,  # used only for automatic μ': μ' = omega/(1-omega) * m_c
     # Optional term proximity on top of the unigram score (Tao & Zhai, SIGIR 2007):
     # score_candidates adds prox_weight * log(prox_alpha + exp(-MinDist)); 0 = pure unigram QL.
-    "prox_weight": 1.0,
+    "prox_weight": 0.5,  # 0.5 since 29 Sep: same leaderboard nDCG as 1.0, slightly higher MAP
     "prox_alpha": 0.3,
     # Optional reciprocal rank fusion with the order candidate_doc_ids arrive in (best-first
     # from the reference retriever; Cormack, Clarke & Buettcher, SIGIR 2009): score_candidates
@@ -120,7 +136,7 @@ CONFIG: Dict[str, object] = {
     "fb_bootstrap_risk": 0.0,  # subtract risk × std over resamples
     "fb_fusion": 0.0,  # final score: (1-w)·z(expanded) + w·z(original query likelihood)
 }
-PREPARE_KEYS = frozenset({"stemmer", "split_alnum", "doc_stopwords"})
+PREPARE_KEYS = frozenset({"stemmer", "split_alnum", "doc_stopwords", "fold_accents"})
 
 # ---------------------------------------------------------------------------
 # Module-level state. prepare() populates this; both retrieval functions
@@ -135,7 +151,7 @@ def prepare(corpus_path: str) -> None:
     """Load the corpus and build collection-wide statistics. Called once,
     before any score_candidates()/relevance_model_feedback() calls."""
     global _MODEL
-    analyzer = Analyzer(stemmer=CONFIG["stemmer"], split_alnum=CONFIG["split_alnum"])
+    analyzer = Analyzer(stemmer=CONFIG["stemmer"], split_alnum=CONFIG["split_alnum"], fold_accents=CONFIG["fold_accents"])
     _MODEL = CollectionModel.from_corpus(load_corpus(corpus_path), analyzer, CONFIG["doc_stopwords"])
     _sync_background(_MODEL)
 
@@ -151,7 +167,7 @@ def score_candidates(query: str, candidate_doc_ids: List[str], k: int = 10) -> L
             "calls. If you're testing manually, do the same."
         )
     _sync_background(_MODEL)
-    return _ql_rerank(query, candidate_doc_ids, k, _MODEL)
+    return _base_rerank(query, candidate_doc_ids, k, _MODEL, CONFIG["score_ranker"])
 
 
 def relevance_model_feedback(
@@ -173,7 +189,10 @@ def relevance_model_feedback(
     _sync_background(_MODEL)
     seed = seed_documents(_MODEL, pseudo_relevant_doc_ids)
     if CONFIG["fb_model"] == "none" or not seed:
-        return _ql_rerank(query, candidate_doc_ids, k, _MODEL)
+        ranker = CONFIG["fb_fallback_ranker"]
+        if ranker == "same":
+            ranker = CONFIG["score_ranker"]
+        return _base_rerank(query, candidate_doc_ids, k, _MODEL, ranker)
 
     terms, weights = _query(query, _MODEL)
     expanded = expanded_query_model(
@@ -231,10 +250,12 @@ def _ql_scores(terms: List[str], weights: Optional[List[float]], doc_ids: List[s
     feedback path weights seed documents with exactly this function, so a
     document ranked below the clean seed also gets less feedback weight."""
     prior = CONFIG["length_prior"]
+    lead_mu = CONFIG["lead_mu"] or CONFIG["mu"]
     scores = {}
     for doc_id in doc_ids:
         score = query_log_likelihood(
-            terms, doc_id, model, CONFIG["smoothing"], CONFIG["mu"], CONFIG["jm_lambda"], weights, CONFIG["dir_plus_delta"]
+            terms, doc_id, model, CONFIG["smoothing"], CONFIG["mu"], CONFIG["jm_lambda"], weights, CONFIG["dir_plus_delta"],
+            CONFIG["lead_weight"], CONFIG["lead_terms"], lead_mu,
         )
         if prior:
             score += prior * math.log1p(model.doc_stats(doc_id)[1])
@@ -242,20 +263,63 @@ def _ql_scores(terms: List[str], weights: Optional[List[float]], doc_ids: List[s
     return scores
 
 
-def _ql_rerank(query: str, candidate_doc_ids: List[str], k: int, model: CollectionModel) -> List[Tuple[str, float]]:
-    """score_candidates(): query likelihood, plus the optional MinDist
-    proximity term when prox_weight > 0 and the query has two or more
-    distinct terms (with one term the proximity term is the same constant
-    for every document), optionally fused with the first-pass order."""
+def _spud_mu(model: CollectionModel) -> float:
+    """Configured SPUD μ', or the paper's collection-adaptive estimate
+    omega/(1-omega) * m_c when spud_mu is zero."""
+    configured = CONFIG["spud_mu"]
+    if configured:
+        if configured <= 0:
+            raise ValueError("spud_mu must be positive, or zero for automatic")
+        return configured
+    omega = CONFIG["spud_omega"]
+    if not 0 < omega < 1:
+        raise ValueError("spud_omega must be between 0 and 1")
+    return omega / (1.0 - omega) * model.spud_background_mass
+
+
+def _spud_scores(terms: List[str], doc_ids: List[str], model: CollectionModel) -> Dict[str, float]:
+    """Efficient SPUD-dir scores: query counts are built once, then each
+    document costs O(number of distinct query terms)."""
+    query_counts = Counter(terms)
+    mu = _spud_mu(model)
+    prior = CONFIG["length_prior"]
+    scores = {}
+    for doc_id in doc_ids:
+        score = spud_log_likelihood(query_counts, doc_id, model, mu)
+        if prior:
+            score += prior * math.log1p(model.doc_stats(doc_id)[1])
+        scores[doc_id] = score
+    return scores
+
+
+def _base_rerank(
+    query: str,
+    candidate_doc_ids: List[str],
+    k: int,
+    model: CollectionModel,
+    ranker: str,
+) -> List[Tuple[str, float]]:
+    """Rerank with QL or SPUD, followed by the same optional MinDist and
+    first-pass fusion layers. Both rankers are unigram language models."""
     terms, weights = _query(query, model)
     doc_ids = list(dict.fromkeys(candidate_doc_ids))
-    scores = _ql_scores(terms, weights, doc_ids, model)
+    if ranker == "ql":
+        scores = _ql_scores(terms, weights, doc_ids, model)
+    elif ranker == "spud":
+        scores = _spud_scores(terms, doc_ids, model)
+    else:
+        raise ValueError(f"unknown base ranker {ranker!r}; choose 'ql' or 'spud'")
     if CONFIG["prox_weight"] > 0 and len(set(terms)) > 1:
         for doc_id in doc_ids:
             scores[doc_id] += CONFIG["prox_weight"] * proximity_score(model.doc_sequence(doc_id), terms, CONFIG["prox_alpha"])
     if CONFIG["first_pass_rrf"] > 0:
         scores = _fuse_with_first_pass(scores, doc_ids, CONFIG["first_pass_rrf"], CONFIG["rrf_k"])
     return rank_by_score(scores, k)
+
+
+def _ql_rerank(query: str, candidate_doc_ids: List[str], k: int, model: CollectionModel) -> List[Tuple[str, float]]:
+    """Pure QL entry used by hand-checkable tests and experiments."""
+    return _base_rerank(query, candidate_doc_ids, k, model, "ql")
 
 
 def _fuse_with_first_pass(scores: Dict[str, float], first_pass: List[str], weight: float, rrf_k: float) -> Dict[str, float]:

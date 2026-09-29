@@ -16,22 +16,27 @@ import pytest
 
 import submission.feedback as feedback
 from submission.corpus_utils import load_corpus
-from submission.language_model import CollectionModel, min_pair_distance, proximity_score
-from submission.text_analysis import QUERY_FILLER, Analyzer, porter_stem, s_stem
+from submission.language_model import CollectionModel, min_pair_distance, proximity_score, spud_log_likelihood
+from submission.text_analysis import QUERY_FILLER, Analyzer, ascii_fold, porter_stem, s_stem
 
 TINY_DOCS = [
     ("d1", "apple banana apple"),  # |D| = 3
     ("d2", "banana cherry"),  # |D| = 2
     ("d3", "cherry cherry apple date"),  # |D| = 4
 ]
-# Textbook settings: P(w|C) = cf/|C|, no proximity term and no first-pass
-# fusion, so every expected score below is plain unigram query likelihood.
+# Textbook settings: P(w|C) = cf/|C|, no lead field, no proximity term and
+# no first-pass fusion, so every expected score below is plain unigram
+# query likelihood.
 PLAIN_ANALYSIS = {
     "stemmer": "none",
     "split_alnum": False,
+    "fold_accents": False,
     "doc_stopwords": False,
     "query_stopwords": True,
     "background": "cf",
+    "score_ranker": "ql",
+    "fb_fallback_ranker": "same",
+    "lead_weight": 0.0,
     "prox_weight": 0.0,
     "first_pass_rrf": 0.0,
 }
@@ -75,6 +80,51 @@ def test_document_frequency_background_matches_hand_computation(tiny):
     assert scores["d1"] == pytest.approx(math.log(18 / 35) + math.log(4 / 35))  # (2+4/7)/5, (0+4/7)/5
     assert scores["d2"] == pytest.approx(math.log(1 / 7) + math.log(11 / 28))  # (0+4/7)/4, (1+4/7)/4
     assert scores["d3"] == pytest.approx(math.log(11 / 42) + math.log(3 / 7))  # (1+4/7)/6, (2+4/7)/6
+
+
+def test_spud_matches_hand_computation(tiny):
+    # SPUD background mass A = sum_D |unique(D)| = 2 + 2 + 3 = 7;
+    # df(apple) = df(cherry) = 2. With mu'=2:
+    # score = |Q| log(mu'/(mu'+V_D))
+    #       + sum_matched log(1 + V_D*tf*A/(mu'*|D|*df)).
+    tiny.setitem(feedback.CONFIG, "score_ranker", "spud")
+    tiny.setitem(feedback.CONFIG, "spud_mu", 2.0)
+    scores = _scores("apple cherry")
+    assert scores["d1"] == pytest.approx(2 * math.log(1 / 2) + math.log(10 / 3))
+    assert scores["d2"] == pytest.approx(2 * math.log(1 / 2) + math.log(11 / 4))
+    assert scores["d3"] == pytest.approx(2 * math.log(2 / 5) + math.log(37 / 16) + math.log(29 / 8))
+    assert [d for d, _ in feedback.score_candidates("apple cherry", ["d1", "d2", "d3"], 3)] == ["d3", "d1", "d2"]
+    assert feedback._MODEL.spud_background_mass > 0
+    tiny.setitem(feedback.CONFIG, "spud_mu", 0.0)
+    tiny.setitem(feedback.CONFIG, "spud_omega", 0.8)
+    assert feedback._spud_mu(feedback._MODEL) == pytest.approx(4 * feedback._MODEL.spud_background_mass)
+
+
+def test_spud_is_invariant_to_verbatim_document_duplication(tmp_path):
+    docs = [("short", "apple banana"), ("verbose", "apple banana apple banana")]
+    model = CollectionModel.from_corpus(
+        load_corpus(_write_corpus(tmp_path / "spud.jsonl", docs)),
+        Analyzer(stemmer="none", split_alnum=False),
+        False,
+    )
+    query = {"apple": 1.0}
+    assert spud_log_likelihood(query, "short", model, 2.0) == pytest.approx(
+        spud_log_likelihood(query, "verbose", model, 2.0)
+    )
+
+
+def test_lead_field_mixture_matches_hand_computation(tiny):
+    # Lead = each document's first term (d1 apple, d2 banana, d3 cherry), smoothed like
+    # the document with mu = 2; P(q|D) = 0.5 P(q|doc) + 0.5 P(q|lead).
+    tiny.setitem(feedback.CONFIG, "smoothing", "dirichlet")
+    tiny.setitem(feedback.CONFIG, "mu", 2.0)
+    tiny.setitem(feedback.CONFIG, "lead_weight", 0.5)
+    tiny.setitem(feedback.CONFIG, "lead_terms", 1)
+    tiny.setitem(feedback.CONFIG, "lead_mu", 2.0)
+    scores = _scores("apple cherry")
+    assert scores["d1"] == pytest.approx(math.log(49 / 90) + math.log(8 / 45))  # (8/15 + 5/9)/2, (2/15 + 2/9)/2
+    assert scores["d2"] == pytest.approx(math.log(7 / 36) + math.log(23 / 72))  # (1/6 + 2/9)/2, (5/12 + 2/9)/2
+    assert scores["d3"] == pytest.approx(math.log(1 / 4) + math.log(1 / 2))  # (5/18 + 2/9)/2, (4/9 + 5/9)/2
 
 
 def test_min_pair_distance_and_proximity_score():
@@ -231,6 +281,27 @@ def test_analyzer_splits_letter_digit_runs_and_flags_stopwords():
     porter = Analyzer(stemmer="porter", split_alnum=True)
     assert porter.terms("What is the origin of COVID-19?", drop_stopwords=True) == ["origin", "covid", "19"]
     assert porter.terms("vaccines vaccinated", drop_stopwords=True) == ["vaccin", "vaccin"]
+
+
+def test_ascii_fold_maps_latin_letters_and_keeps_token_boundaries():
+    assert ascii_fold("Müller café naïve Søren Straße") == "Muller cafe naive Soren Strasse"
+    assert ascii_fold("plain ascii text") == "plain ascii text"
+    folded = Analyzer(stemmer="none", split_alnum=False, fold_accents=True)
+    plain = Analyzer(stemmer="none", split_alnum=False)
+    assert folded.terms("Müller", drop_stopwords=False) == ["muller"]
+    assert plain.terms("Müller", drop_stopwords=False) == ["m", "ller"]
+    # Curly apostrophes, dashes and other scripts still separate tokens exactly as without folding.
+    for text in ["don’t", "state–of–the–art", "α-helix", "plain text"]:
+        assert folded.terms(text, drop_stopwords=False) == plain.terms(text, drop_stopwords=False)
+
+
+def test_accent_folding_lets_an_ascii_query_match_an_accented_document(tmp_path, monkeypatch):
+    for key, value in PLAIN_ANALYSIS.items():
+        monkeypatch.setitem(feedback.CONFIG, key, value)
+    monkeypatch.setitem(feedback.CONFIG, "fold_accents", True)
+    feedback.prepare(_write_corpus(tmp_path / "c.jsonl", [("d1", "a note on wine"), ("d2", "a note by Müller")]))
+    assert feedback._MODEL.query_terms("Muller", drop_stopwords=True) == ["muller"]
+    assert [d for d, _ in feedback.score_candidates("Muller", ["d1", "d2"], 2)] == ["d2", "d1"]
 
 
 @pytest.mark.parametrize("stemmer", ["porter", "s", "none"])

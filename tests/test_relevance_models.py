@@ -163,10 +163,14 @@ TINY_DOCS = [("d1", "apple banana apple"), ("d2", "banana cherry"), ("d3", "cher
 TINY_CONFIG = {
     "stemmer": "none",
     "split_alnum": False,
+    "fold_accents": False,
     "doc_stopwords": False,
     "query_stopwords": True,
     "smoothing": "dirichlet",
     "background": "cf",
+    "score_ranker": "ql",
+    "fb_fallback_ranker": "same",
+    "lead_weight": 0.0,
     "prox_weight": 0.0,
     "first_pass_rrf": 0.0,
     "mu": 2.0,
@@ -253,6 +257,16 @@ def test_fb_model_none_ignores_the_seed(tiny, fusion):
     tiny.setitem(feedback.CONFIG, "fb_model", "none")
     tiny.setitem(feedback.CONFIG, "first_pass_rrf", fusion)
     assert feedback.relevance_model_feedback("apple", ["d2"], ALL, 3) == feedback.score_candidates("apple", ALL, 3)
+
+
+def test_fb_model_none_can_use_seed_independent_spud_ranker(tiny):
+    tiny.setitem(feedback.CONFIG, "fb_model", "none")
+    tiny.setitem(feedback.CONFIG, "fb_fallback_ranker", "spud")
+    tiny.setitem(feedback.CONFIG, "spud_mu", 2.0)
+    a = feedback.relevance_model_feedback("apple cherry", ["d1"], ALL, 3)
+    b = feedback.relevance_model_feedback("apple cherry", ["d2", "d3"], ALL, 3)
+    assert a == b
+    assert _ids(a) == ["d3", "d1", "d2"]
 
 
 def test_rm2_feedback_runs_end_to_end(tiny):

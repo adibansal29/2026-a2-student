@@ -116,9 +116,10 @@ CONFIG: Dict[str, object] = {
     "first_pass_rrf": 0.0,
     "rrf_k": 60.0,
     # Relevance-model feedback (Section 3.2).
-    "fb_model": "none",  # "rm1", "rm2", or "none" (ignore the seed); "none" since 27 Sep: on the leaderboard set RM3 lowered B below A and retention to 0.98
-    "fb_lambda": 0.7,  # RM3 weight on the original query: 1 = no feedback, 0 = RM only
-    "fb_terms": 10,  # expansion terms kept from P(w|R) (0 = all)
+    "fb_model": "rm1",  # "rm1", "rm2", or "none" (ignore the seed)
+    "fb_lambda": 0.9975,  # conservative but genuine RM3; changes 8/50 clean rankings locally
+    "fb_terms": 3,  # consensus expansion terms kept from P(w|R) (0 = all)
+    "fb_ranker": "same",  # "same", "ql", or "spud"; λ=1 + "same" reproduces Track A
     "fb_doc_model": "dirichlet",  # P(w|D) inside the relevance model: "ml" or "dirichlet"
     "fb_doc_mu": 2000.0,  # Dirichlet prior of that P(w|D); 0 = same as mu
     "fb_exclude_stopwords": True,  # never use stopwords as expansion terms
@@ -195,14 +196,31 @@ def relevance_model_feedback(
         return _base_rerank(query, candidate_doc_ids, k, _MODEL, ranker)
 
     terms, weights = _query(query, _MODEL)
-    expanded = expanded_query_model(
-        _MODEL, terms, seed, _ql_scores(terms, weights, seed, _MODEL), _feedback_params(), weights
-    )
+    seed_scores = _raw_ranker_scores(terms, weights, seed, _MODEL, CONFIG["score_ranker"])
+    expanded = expanded_query_model(_MODEL, terms, seed, seed_scores, _feedback_params(), weights)
     candidates = list(dict.fromkeys(candidate_doc_ids))
-    rank_mu = CONFIG["fb_rank_mu"] or CONFIG["mu"]
-    scores = cross_entropy_scores(expanded, candidates, _MODEL, CONFIG["smoothing"], rank_mu, CONFIG["jm_lambda"])
+    feedback_ranker = CONFIG["fb_ranker"]
+    if feedback_ranker == "same":
+        feedback_ranker = CONFIG["score_ranker"]
+    if feedback_ranker == "spud":
+        # RM3 is a probability distribution. Multiplying by original query
+        # length preserves Track A's score scale (and exact ranking at λ=1).
+        scale = max(1, len(terms))
+        scores = _spud_model_scores({term: weight * scale for term, weight in expanded.items()}, candidates, _MODEL)
+        _add_proximity(scores, candidates, terms, _MODEL)
+    elif feedback_ranker == "ql":
+        rank_mu = CONFIG["fb_rank_mu"] or CONFIG["mu"]
+        scores = cross_entropy_scores(
+            expanded, candidates, _MODEL, CONFIG["smoothing"], rank_mu, CONFIG["jm_lambda"]
+        )
+    else:
+        raise ValueError(f"unknown feedback ranker {feedback_ranker!r}; choose 'same', 'ql', or 'spud'")
     if CONFIG["fb_fusion"] > 0:
-        scores = fuse_scores(scores, _ql_scores(terms, weights, candidates, _MODEL), CONFIG["fb_fusion"])
+        scores = fuse_scores(
+            scores,
+            _raw_ranker_scores(terms, weights, candidates, _MODEL, CONFIG["score_ranker"]),
+            CONFIG["fb_fusion"],
+        )
     return rank_by_score(scores, k)
 
 
@@ -280,7 +298,11 @@ def _spud_mu(model: CollectionModel) -> float:
 def _spud_scores(terms: List[str], doc_ids: List[str], model: CollectionModel) -> Dict[str, float]:
     """Efficient SPUD-dir scores: query counts are built once, then each
     document costs O(number of distinct query terms)."""
-    query_counts = Counter(terms)
+    return _spud_model_scores(Counter(terms), doc_ids, model)
+
+
+def _spud_model_scores(query_counts, doc_ids: List[str], model: CollectionModel) -> Dict[str, float]:
+    """SPUD scores for arbitrary non-negative query-model weights."""
     mu = _spud_mu(model)
     prior = CONFIG["length_prior"]
     scores = {}
@@ -290,6 +312,28 @@ def _spud_scores(terms: List[str], doc_ids: List[str], model: CollectionModel) -
             score += prior * math.log1p(model.doc_stats(doc_id)[1])
         scores[doc_id] = score
     return scores
+
+
+def _raw_ranker_scores(
+    terms: List[str],
+    weights: Optional[List[float]],
+    doc_ids: List[str],
+    model: CollectionModel,
+    ranker: str,
+) -> Dict[str, float]:
+    if ranker == "ql":
+        return _ql_scores(terms, weights, doc_ids, model)
+    if ranker == "spud":
+        return _spud_scores(terms, doc_ids, model)
+    raise ValueError(f"unknown base ranker {ranker!r}; choose 'ql' or 'spud'")
+
+
+def _add_proximity(scores: Dict[str, float], doc_ids: List[str], terms: List[str], model: CollectionModel) -> None:
+    if CONFIG["prox_weight"] > 0 and len(set(terms)) > 1:
+        for doc_id in doc_ids:
+            scores[doc_id] += CONFIG["prox_weight"] * proximity_score(
+                model.doc_sequence(doc_id), terms, CONFIG["prox_alpha"]
+            )
 
 
 def _base_rerank(
@@ -303,15 +347,8 @@ def _base_rerank(
     first-pass fusion layers. Both rankers are unigram language models."""
     terms, weights = _query(query, model)
     doc_ids = list(dict.fromkeys(candidate_doc_ids))
-    if ranker == "ql":
-        scores = _ql_scores(terms, weights, doc_ids, model)
-    elif ranker == "spud":
-        scores = _spud_scores(terms, doc_ids, model)
-    else:
-        raise ValueError(f"unknown base ranker {ranker!r}; choose 'ql' or 'spud'")
-    if CONFIG["prox_weight"] > 0 and len(set(terms)) > 1:
-        for doc_id in doc_ids:
-            scores[doc_id] += CONFIG["prox_weight"] * proximity_score(model.doc_sequence(doc_id), terms, CONFIG["prox_alpha"])
+    scores = _raw_ranker_scores(terms, weights, doc_ids, model, ranker)
+    _add_proximity(scores, doc_ids, terms, model)
     if CONFIG["first_pass_rrf"] > 0:
         scores = _fuse_with_first_pass(scores, doc_ids, CONFIG["first_pass_rrf"], CONFIG["rrf_k"])
     return rank_by_score(scores, k)

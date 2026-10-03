@@ -177,8 +177,10 @@ TINY_CONFIG = {
     "fb_model": "rm1",
     "fb_lambda": 0.5,
     "fb_terms": 0,
+    "fb_ranker": "same",
     "fb_doc_model": "ml",
     "fb_exclude_stopwords": True,
+    "fb_min_df": 1,
 }
 ALL = ["d1", "d2", "d3"]
 
@@ -235,6 +237,22 @@ def test_lambda_one_ranks_exactly_like_query_likelihood(tiny):
     assert _ids(feedback.relevance_model_feedback("apple cherry", ["d1", "d3"], ALL, 3)) == _ids(
         feedback.score_candidates("apple cherry", ALL, 3)
     )
+
+
+def test_lambda_one_spud_feedback_ranks_exactly_like_spud_track_a(tiny):
+    tiny.setitem(feedback.CONFIG, "score_ranker", "spud")
+    tiny.setitem(feedback.CONFIG, "fb_ranker", "same")
+    tiny.setitem(feedback.CONFIG, "spud_mu", 2.0)
+    tiny.setitem(feedback.CONFIG, "fb_lambda", 1.0)
+    assert _ids(feedback.relevance_model_feedback("apple cherry", ["d1"], ALL, 3)) == _ids(
+        feedback.score_candidates("apple cherry", ALL, 3)
+    )
+
+
+def test_feedback_ranking_genuinely_depends_on_seed(tiny):
+    from_d1 = _ids(feedback.relevance_model_feedback("apple cherry", ["d1"], ALL, 3))
+    from_d2 = _ids(feedback.relevance_model_feedback("apple cherry", ["d2"], ALL, 3))
+    assert from_d1 != from_d2
 
 
 def test_seed_order_duplicates_and_unknown_ids_do_not_change_the_result(tiny):

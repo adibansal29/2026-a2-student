@@ -169,15 +169,14 @@ TINY_CONFIG = {
     "smoothing": "dirichlet",
     "background": "cf",
     "score_ranker": "ql",
-    "fb_fallback_ranker": "same",
     "lead_weight": 0.0,
     "prox_weight": 0.0,
     "first_pass_rrf": 0.0,
+    "length_prior": 0.0,
     "mu": 2.0,
     "fb_model": "rm1",
     "fb_lambda": 0.5,
     "fb_terms": 0,
-    "fb_ranker": "same",
     "fb_doc_model": "ml",
     "fb_exclude_stopwords": True,
     "fb_min_df": 1,
@@ -232,21 +231,41 @@ def _ids(results):
     return [doc_id for doc_id, _score in results]
 
 
-def test_lambda_one_ranks_exactly_like_query_likelihood(tiny):
-    tiny.setitem(feedback.CONFIG, "fb_lambda", 1.0)
-    assert _ids(feedback.relevance_model_feedback("apple cherry", ["d1", "d3"], ALL, 3)) == _ids(
-        feedback.score_candidates("apple cherry", ALL, 3)
-    )
-
-
-def test_lambda_one_spud_feedback_ranks_exactly_like_spud_track_a(tiny):
-    tiny.setitem(feedback.CONFIG, "score_ranker", "spud")
-    tiny.setitem(feedback.CONFIG, "fb_ranker", "same")
+@pytest.mark.parametrize("ranker", ["ql", "spud"])
+@pytest.mark.parametrize("switch_off", ["lambda_one", "fb_model_none", "empty_seed"])
+def test_feedback_switched_off_returns_exactly_score_candidates(tiny, ranker, switch_off):
+    # One document model for Tracks A/B/C: with feedback off, relevance_model_feedback()
+    # returns score_candidates()'s ranking AND scores, proximity term included.
+    tiny.setitem(feedback.CONFIG, "score_ranker", ranker)
     tiny.setitem(feedback.CONFIG, "spud_mu", 2.0)
-    tiny.setitem(feedback.CONFIG, "fb_lambda", 1.0)
-    assert _ids(feedback.relevance_model_feedback("apple cherry", ["d1"], ALL, 3)) == _ids(
-        feedback.score_candidates("apple cherry", ALL, 3)
-    )
+    tiny.setitem(feedback.CONFIG, "prox_weight", 0.5)
+    seed = ["d1", "d3"]
+    if switch_off == "lambda_one":
+        tiny.setitem(feedback.CONFIG, "fb_lambda", 1.0)
+    elif switch_off == "fb_model_none":
+        tiny.setitem(feedback.CONFIG, "fb_model", "none")
+    else:
+        seed = []
+    for query in ("apple cherry", "apple apple cherry", "cherry date apple", "banana"):
+        assert feedback.relevance_model_feedback(query, seed, ALL, 3) == feedback.score_candidates(query, ALL, 3)
+
+
+@pytest.mark.parametrize("ranker", ["ql", "spud"])
+def test_feedback_on_scores_with_the_same_document_model(tiny, ranker):
+    # λ < 1 changes the scores, but only through the expanded query: the feedback
+    # score is the base model's score of the RM3 query scaled to |Q|, plus proximity.
+    tiny.setitem(feedback.CONFIG, "score_ranker", ranker)
+    tiny.setitem(feedback.CONFIG, "spud_mu", 2.0)
+    tiny.setitem(feedback.CONFIG, "prox_weight", 0.5)
+    terms = ["apple", "cherry"]
+    seed = feedback.seed_documents(feedback._MODEL, ["d1", "d3"])
+    seed_scores = feedback._raw_ranker_scores(terms, None, seed, feedback._MODEL, ranker)
+    expanded = feedback.expanded_query_model(feedback._MODEL, terms, seed, seed_scores, feedback._feedback_params())
+    expected = feedback._model_scores({t: 2 * w for t, w in expanded.items()}, ALL, feedback._MODEL, ranker)
+    feedback._add_proximity(expected, ALL, terms, feedback._MODEL)
+    results = dict(feedback.relevance_model_feedback("apple cherry", ["d1", "d3"], ALL, 3))
+    assert results == pytest.approx(expected)
+    assert results != dict(feedback.score_candidates("apple cherry", ALL, 3))
 
 
 def test_feedback_ranking_genuinely_depends_on_seed(tiny):
@@ -275,16 +294,6 @@ def test_fb_model_none_ignores_the_seed(tiny, fusion):
     tiny.setitem(feedback.CONFIG, "fb_model", "none")
     tiny.setitem(feedback.CONFIG, "first_pass_rrf", fusion)
     assert feedback.relevance_model_feedback("apple", ["d2"], ALL, 3) == feedback.score_candidates("apple", ALL, 3)
-
-
-def test_fb_model_none_can_use_seed_independent_spud_ranker(tiny):
-    tiny.setitem(feedback.CONFIG, "fb_model", "none")
-    tiny.setitem(feedback.CONFIG, "fb_fallback_ranker", "spud")
-    tiny.setitem(feedback.CONFIG, "spud_mu", 2.0)
-    a = feedback.relevance_model_feedback("apple cherry", ["d1"], ALL, 3)
-    b = feedback.relevance_model_feedback("apple cherry", ["d2", "d3"], ALL, 3)
-    assert a == b
-    assert _ids(a) == ["d3", "d1", "d2"]
 
 
 def test_rm2_feedback_runs_end_to_end(tiny):

@@ -35,10 +35,10 @@ PLAIN_ANALYSIS = {
     "query_stopwords": True,
     "background": "cf",
     "score_ranker": "ql",
-    "fb_fallback_ranker": "same",
     "lead_weight": 0.0,
     "prox_weight": 0.0,
     "first_pass_rrf": 0.0,
+    "length_prior": 0.0,
 }
 TOY_CORPUS = os.path.join(os.path.dirname(__file__), "..", "data", "toy", "corpus.jsonl")
 

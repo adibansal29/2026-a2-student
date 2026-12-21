@@ -51,8 +51,9 @@ def ascii_fold(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text.translate(_LATIN_EXTRA))
     return _NON_ASCII_RE.sub(" ", _COMBINING_RE.sub("", decomposed))
 
-# Classic English function-word list (in the spirit of the NLTK / SMART
-# lists), deliberately excluding single letters that carry meaning in this
+# Hand-written list of 154 common English function words; no stopword library
+# or corpus is loaded. Unlike the usual published lists it has no contraction
+# fragments ("don", "ll") and no single letters that carry meaning in this
 # domain ("vitamin d", "t cell", "hepatitis b").
 STOPWORDS: FrozenSet[str] = frozenset(
     """

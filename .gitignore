@@ -1,28 +1,60 @@
-__pycache__/
-*.pyc
-.pytest_cache/
-pytest-cache-files-*/
-.DS_Store
-*.egg-info/
-
-# Experiment outputs and downloaded data (only the shipped toy set is tracked)
-runs/
-data/*
-!data/README.md
-!data/toy/
-
-# Local working notes
-PLAN.md
-IDEAS.md
-
-# Submission zips and build output
-dist/
-*.zip
-
-# Editor, OS and environment files
-.vscode/
-.idea/
+# Python environments and generated caches
 .venv/
 venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Local configuration, credentials and editor files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.claude/
+.codex/
+.vscode/
+.idea/
+.DS_Store
 Thumbs.db
 desktop.ini
+
+# Rebuildable outputs and submission archives
+/runs/
+/dist/
+/submissions/
+*.zip
+*.tar
+*.tar.gz
+*.log
+
+# LaTeX intermediates
+*.aux
+*.fdb_latexmk
+*.fls
+*.out
+*.synctex.gz
+*.toc
+
+# Real data is local; retain the small starter fixtures
+/data/*
+!/data/README.md
+!/data/toy/
+/RERANKING_NOTES.md
+/PLAN.md
+/IDEAS.md
+pytest-cache-files-*/
+
+# Reports and assignment deliverables are not part of the source repository
+/report/
+/reports/
+/report.pdf
+/report.zip
+*.pt
+*.pth
+*.onnx
+*.safetensors

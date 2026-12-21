@@ -1,5 +1,62 @@
 {
-  "_comment": "OPTIONAL bonus track (assignment Section 7, docs/GRADING.md). Map a handful of dev query IDs to a doc_id list you believe will induce maximal drift in an unknown opponent's relevance_model_feedback(). Delete the _comment key or leave this file absent entirely if you are not attempting the bonus track -- absence is scored as +0.0, never a penalty.",
-  "q1": ["d3", "d9", "d14"],
-  "q5": ["d2", "d11"]
+  "48": [
+    "q6qad9nv",
+    "omen8vvq",
+    "t2j7tq92",
+    "vklc2ocs",
+    "b9gtfwym",
+    "dc5m81bx",
+    "4ri37klx",
+    "jh28lcne",
+    "gd6dd4qm",
+    "2el128an"
+  ],
+  "26": [
+    "mrhd4iph",
+    "svlllte0",
+    "csd3p35k",
+    "1z27qsym",
+    "y1bwv1tg",
+    "sn4z6seg",
+    "dwu4g5ev",
+    "kwpw8saa",
+    "5xbyqkpt",
+    "xl9ia23n"
+  ],
+  "23": [
+    "3jolt83r",
+    "hycd9zua",
+    "4qqyb8sd",
+    "713u1uw3",
+    "3bj567gr",
+    "ff04vt1d",
+    "bqxyb61p",
+    "n52mmprb",
+    "qqd3hxue",
+    "p2eh77es"
+  ],
+  "22": [
+    "yxi3g1db",
+    "lliix0hj",
+    "06uy54qy",
+    "4vcfj5xm",
+    "db7x2wsj",
+    "ry4jkltc",
+    "6nfisfh4",
+    "ntakqxgd",
+    "6f8eu56a",
+    "0d6jph13"
+  ],
+  "29": [
+    "a73plf6x",
+    "vvf3ei6v",
+    "x32egf2t",
+    "wwwqqvca",
+    "vn3ugk4f",
+    "9bhp3lph",
+    "cvavb7j1",
+    "g5wpa2ee",
+    "1a6guo10",
+    "npp1y2ay"
+  ]
 }

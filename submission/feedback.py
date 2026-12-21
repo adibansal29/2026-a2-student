@@ -42,17 +42,19 @@ change their signatures, or move them out of this file.
             pseudo_relevant_doc_ids and not from outside either list.
         Return up to k (doc_id, score) pairs, sorted by score descending.
 
-Implementation: score_candidates() is a smoothed unigram query-likelihood
-reranker with configurable text analysis (submission/text_analysis.py) and
-smoothing (submission/language_model.py), with an optional lead (title)
-field mixed into P(w|D) and optional proximity and first-pass rank fusion
-on top (CONFIG). relevance_model_feedback()
-estimates an RM1 or RM2 relevance model from pseudo_relevant_doc_ids,
-interpolates it with the query (RM3), and reranks candidate_doc_ids by
-cross-entropy (submission/relevance_models.py).
+Implementation: score_candidates() is a unigram query-likelihood reranker
+with configurable text analysis (submission/text_analysis.py) and document
+model (submission/language_model.py): multinomial QL with Dirichlet / JM /
+two-stage smoothing, or SPUD-dir (CONFIG["score_ranker"]), with an optional
+lead (title) field mixed into P(w|D) and optional proximity and first-pass
+rank fusion on top (CONFIG). relevance_model_feedback() estimates an RM1 or
+RM2 relevance model from pseudo_relevant_doc_ids, interpolates it with the
+query (RM3, submission/relevance_models.py), and reranks candidate_doc_ids
+with the SAME document model and proximity signal as score_candidates(),
+so with feedback off (λ = 1, fb_model "none", or an empty seed) it returns
+exactly score_candidates()'s ranking and scores.
 """
 import math
-from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
 from submission.corpus_utils import load_corpus
@@ -67,7 +69,6 @@ from submission.language_model import (
 )
 from submission.relevance_models import (
     FeedbackParams,
-    cross_entropy_scores,
     expanded_query_model,
     fuse_scores,
     seed_documents,
@@ -92,17 +93,18 @@ CONFIG: Dict[str, object] = {
     "jm_lambda": 0.5,  # background weight (jm, two_stage)
     "dir_plus_delta": 0.0,  # Dir+ lower bound (Lv & Zhai 2011); 0 = plain query likelihood
     "query_idf_power": 0.0,  # weight query terms by log(|C|/cf)^power; 0 = unweighted
-    "length_prior": 0.0,  # score_candidates adds length_prior * log(1 + |D|) (a document prior)
+    "length_prior": -0.25,  # score_candidates adds length_prior * log(1 + |D|) (a document prior); -0.25 helped SciFact/NFCorpus/ArguAna
     # Optional lead ("title") field: the first lead_terms terms of a document, where the
     # ir_datasets text puts the title, as a second unigram model mixed into P(w|D) (Ogilvie &
     # Callan, SIGIR 2003): P(w|D) = (1 - lead_weight) P(w|doc) + lead_weight P(w|lead); 0 = off.
     "lead_weight": 0.0,
     "lead_terms": 15,
     "lead_mu": 0.0,  # Dirichlet prior of P(w|lead); 0 = same as mu
-    # Base rankers. "same" makes the no-feedback Track B path use score_ranker.
-    # Automatic SPUD won the 29 Sep B-only leaderboard trial (0.5376 vs QL 0.5357).
+    # Document model used by BOTH score_candidates() and relevance_model_feedback():
+    # "ql" = multinomial query likelihood with the smoothing above, "spud" = SPUD-dir
+    # (Cummins, Paik & Lv, TOIS 2015), a query-likelihood model under a Polya-urn (DCM)
+    # document model. On the leaderboard SPUD scored A 0.5376 vs QL 0.5357.
     "score_ranker": "spud",  # "ql" or "spud"
-    "fb_fallback_ranker": "same",  # "same", "ql", or "spud"
     "spud_mu": 0.0,  # SPUD-dir μ'; 0 = automatic 4*m_c (paper's recommendation)
     "spud_omega": 0.8,  # used only for automatic μ': μ' = omega/(1-omega) * m_c
     # Optional term proximity on top of the unigram score (Tao & Zhai, SIGIR 2007):
@@ -117,13 +119,11 @@ CONFIG: Dict[str, object] = {
     "rrf_k": 60.0,
     # Relevance-model feedback (Section 3.2).
     "fb_model": "rm1",  # "rm1", "rm2", or "none" (ignore the seed)
-    "fb_lambda": 0.9975,  # conservative but genuine RM3; changes 8/50 clean rankings locally
+    "fb_lambda": 0.9975,  # conservative but genuine RM3; dev B +0.0008 over A
     "fb_terms": 3,  # consensus expansion terms kept from P(w|R) (0 = all)
-    "fb_ranker": "same",  # "same", "ql", or "spud"; λ=1 + "same" reproduces Track A
     "fb_doc_model": "dirichlet",  # P(w|D) inside the relevance model: "ml" or "dirichlet"
     "fb_doc_mu": 2000.0,  # Dirichlet prior of that P(w|D); 0 = same as mu
     "fb_exclude_stopwords": True,  # never use stopwords as expansion terms
-    "fb_rank_mu": 0.0,  # Dirichlet prior when ranking by the expanded query; 0 = same as mu
     # Robustness refinements (submission/relevance_models.py); neutral values = textbook RM3.
     "fb_doc_weight_power": 1.0,  # P(D|Q) ∝ P(Q|D)^power
     "fb_coverage_power": 0.0,  # × (share of query terms in D)^power
@@ -188,37 +188,26 @@ def relevance_model_feedback(
             "score_candidates()'s error for the same reason."
         )
     _sync_background(_MODEL)
+    ranker = CONFIG["score_ranker"]  # the one document model shared with score_candidates()
     seed = seed_documents(_MODEL, pseudo_relevant_doc_ids)
     if CONFIG["fb_model"] == "none" or not seed:
-        ranker = CONFIG["fb_fallback_ranker"]
-        if ranker == "same":
-            ranker = CONFIG["score_ranker"]
         return _base_rerank(query, candidate_doc_ids, k, _MODEL, ranker)
 
     terms, weights = _query(query, _MODEL)
-    seed_scores = _raw_ranker_scores(terms, weights, seed, _MODEL, CONFIG["score_ranker"])
+    seed_scores = _raw_ranker_scores(terms, weights, seed, _MODEL, ranker)
     expanded = expanded_query_model(_MODEL, terms, seed, seed_scores, _feedback_params(), weights)
     candidates = list(dict.fromkeys(candidate_doc_ids))
-    feedback_ranker = CONFIG["fb_ranker"]
-    if feedback_ranker == "same":
-        feedback_ranker = CONFIG["score_ranker"]
-    if feedback_ranker == "spud":
-        # RM3 is a probability distribution. Multiplying by original query
-        # length preserves Track A's score scale (and exact ranking at λ=1).
-        scale = max(1, len(terms))
-        scores = _spud_model_scores({term: weight * scale for term, weight in expanded.items()}, candidates, _MODEL)
-        _add_proximity(scores, candidates, terms, _MODEL)
-    elif feedback_ranker == "ql":
-        rank_mu = CONFIG["fb_rank_mu"] or CONFIG["mu"]
-        scores = cross_entropy_scores(
-            expanded, candidates, _MODEL, CONFIG["smoothing"], rank_mu, CONFIG["jm_lambda"]
-        )
-    else:
-        raise ValueError(f"unknown feedback ranker {feedback_ranker!r}; choose 'same', 'ql', or 'spud'")
+    # RM3 is a probability distribution; multiplying it by the query length puts
+    # it on score_candidates()'s query-count scale. Score it with the same
+    # document model and proximity term, so ranking by it is cross-entropy
+    # ranking and λ = 1 reproduces score_candidates() exactly.
+    scale = max(1, len(terms))
+    scores = _model_scores({term: weight * scale for term, weight in expanded.items()}, candidates, _MODEL, ranker)
+    _add_proximity(scores, candidates, terms, _MODEL)
     if CONFIG["fb_fusion"] > 0:
         scores = fuse_scores(
             scores,
-            _raw_ranker_scores(terms, weights, candidates, _MODEL, CONFIG["score_ranker"]),
+            _raw_ranker_scores(terms, weights, candidates, _MODEL, ranker),
             CONFIG["fb_fusion"],
         )
     return rank_by_score(scores, k)
@@ -263,10 +252,21 @@ def _query(query: str, model: CollectionModel) -> Tuple[List[str], Optional[List
     return terms, idf_weights(terms, model, CONFIG["query_idf_power"])
 
 
-def _ql_scores(terms: List[str], weights: Optional[List[float]], doc_ids: List[str], model: CollectionModel) -> Dict[str, float]:
-    """The score_candidates() score of each document, in doc_ids order. The
-    feedback path weights seed documents with exactly this function, so a
-    document ranked below the clean seed also gets less feedback weight."""
+def _query_counts(terms: List[str], weights: Optional[List[float]]) -> Dict[str, float]:
+    """The query as a weighted term model {term: count}: repeated terms add
+    up, and IDF weights (when on) replace the 1 per occurrence."""
+    counts: Dict[str, float] = {}
+    for i, term in enumerate(terms):
+        counts[term] = counts.get(term, 0) + (weights[i] if weights is not None else 1)
+    return counts
+
+
+def _ql_model_scores(query_counts, doc_ids: List[str], model: CollectionModel) -> Dict[str, float]:
+    """Multinomial query likelihood of a weighted query model,
+    sum_w weight(w) log P(w|D), with the smoothing, Dir+ and lead field set in
+    CONFIG, plus the optional document length prior."""
+    terms = [term for term, weight in query_counts.items() if weight > 0]
+    weights = [query_counts[term] for term in terms]
     prior = CONFIG["length_prior"]
     lead_mu = CONFIG["lead_mu"] or CONFIG["mu"]
     scores = {}
@@ -295,14 +295,9 @@ def _spud_mu(model: CollectionModel) -> float:
     return omega / (1.0 - omega) * model.spud_background_mass
 
 
-def _spud_scores(terms: List[str], doc_ids: List[str], model: CollectionModel) -> Dict[str, float]:
-    """Efficient SPUD-dir scores: query counts are built once, then each
-    document costs O(number of distinct query terms)."""
-    return _spud_model_scores(Counter(terms), doc_ids, model)
-
-
 def _spud_model_scores(query_counts, doc_ids: List[str], model: CollectionModel) -> Dict[str, float]:
-    """SPUD scores for arbitrary non-negative query-model weights."""
+    """SPUD-dir scores for arbitrary non-negative query-model weights; each
+    document costs O(number of distinct query terms)."""
     mu = _spud_mu(model)
     prior = CONFIG["length_prior"]
     scores = {}
@@ -314,6 +309,18 @@ def _spud_model_scores(query_counts, doc_ids: List[str], model: CollectionModel)
     return scores
 
 
+def _model_scores(query_counts, doc_ids: List[str], model: CollectionModel, ranker: str) -> Dict[str, float]:
+    """Scores of a weighted query model {term: weight} under the document
+    model `ranker`, in doc_ids order. score_candidates() passes the query's
+    term counts; relevance_model_feedback() passes the RM3 model scaled to
+    the same total weight."""
+    if ranker == "ql":
+        return _ql_model_scores(query_counts, doc_ids, model)
+    if ranker == "spud":
+        return _spud_model_scores(query_counts, doc_ids, model)
+    raise ValueError(f"unknown base ranker {ranker!r}; choose 'ql' or 'spud'")
+
+
 def _raw_ranker_scores(
     terms: List[str],
     weights: Optional[List[float]],
@@ -321,11 +328,11 @@ def _raw_ranker_scores(
     model: CollectionModel,
     ranker: str,
 ) -> Dict[str, float]:
-    if ranker == "ql":
-        return _ql_scores(terms, weights, doc_ids, model)
-    if ranker == "spud":
-        return _spud_scores(terms, doc_ids, model)
-    raise ValueError(f"unknown base ranker {ranker!r}; choose 'ql' or 'spud'")
+    """The score_candidates() score of each document before proximity and
+    fusion. The feedback path weights seed documents with exactly this
+    function, so a document ranked below the clean seed also gets less
+    feedback weight."""
+    return _model_scores(_query_counts(terms, weights), doc_ids, model, ranker)
 
 
 def _add_proximity(scores: Dict[str, float], doc_ids: List[str], terms: List[str], model: CollectionModel) -> None:
